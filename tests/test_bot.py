@@ -1,0 +1,202 @@
+import hashlib
+import hmac
+import json
+from datetime import datetime
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agent import Agent
+from app.config import Settings
+from app.main import Bot, create_app
+from app.store import Store
+from app.tasks import TaskService, quick_command
+from app.whatsapp import extract_messages, split_text, verify_signature
+
+TZ = ZoneInfo("Asia/Dhaka")
+OWNER = "8801711111111"
+
+
+class Clock:
+    def __init__(self, dt):
+        self.dt = dt
+
+    def __call__(self):
+        return self.dt
+
+
+class FakeWA:
+    def __init__(self):
+        self.sent, self.templates = [], []
+
+    def send_text(self, to, text):
+        self.sent.append((to, text))
+
+    def send_template(self, to, name, lang, params):
+        self.templates.append((to, name, params))
+
+    def mark_read(self, _id):
+        pass
+
+
+class FakeSheet:
+    def __init__(self):
+        self.done_rows = []
+
+    def mark_done(self, row):
+        self.done_rows.append(row)
+
+    def open_items(self):
+        return [{"row": 98, "todo": "ecom ops timeline", "status": ""}]
+
+
+def make(env=None, when=datetime(2026, 12, 9, 10, 0, tzinfo=TZ)):
+    clock = Clock(when)
+    store = Store(":memory:")
+    sheet = FakeSheet()
+    svc = TaskService(store, "Asia/Dhaka", sheet, clock=clock)
+    cfg = Settings(owner_number=OWNER, feed_token="feedtok", app_secret="secret", verify_token="vt", **(env or {}))
+    agent = SimpleNamespace(reply=lambda text, recent: f"claude:{text}")
+    wa = FakeWA()
+    return Bot(cfg, store, wa, agent, svc), clock, sheet
+
+
+def test_quick_commands_add_done_undo_list():
+    bot, _, _ = make()
+    svc = bot.svc
+    assert "Added as *1*" in quick_command(svc, "add: Approve Pandamart deals")
+    quick_command(svc, "Add - Call Shihab")
+    out = quick_command(svc, "done 1, 3")
+    assert "Done: 1" in out and "No task numbered 3" in out
+    assert "~1. Approve Pandamart deals~" in quick_command(svc, "list")
+    assert "Reopened: 1" in quick_command(svc, "undo 1")
+    assert quick_command(svc, "what should I do first?") is None
+
+
+def test_done_updates_sheet_row():
+    bot, _, sheet = make()
+    bot.svc.sync_from_feed([{"text": "ecom ops timeline", "category": "Daily Sync sheet", "sheet_row": 98}])
+    quick_command(bot.svc, "done 1")
+    assert sheet.done_rows == [98]
+
+
+def test_feed_merge_keeps_numbers_and_done_moves_forward():
+    bot, _, _ = make()
+    svc = bot.svc
+    r = svc.sync_from_feed([{"number": 4, "text": "Approve deals"}, {"text": "Reply Grey"}])
+    assert r["added"] == 2
+    assert [t["number"] for t in svc.list_tasks()] == [4, 5]
+    quick_command(svc, "done 4")
+    svc.sync_from_feed([{"number": 4, "text": "Approve deals (Shihab)", "done": False}])
+    t = bot.store.get_task(svc.today(), 4)
+    assert t["done"] == 1 and "Shihab" in t["text"]
+    svc.sync_from_feed([{"number": 5, "text": "Reply Grey", "done": True}])
+    msg, ids = svc.pending_changes()
+    assert "Done:" in msg and "~5. Reply Grey~" in msg
+
+
+def test_incoming_only_from_owner_and_dedup():
+    bot, _, _ = make()
+    bot.handle_incoming({"id": "w1", "from": "8800000", "text": "list"})
+    assert bot.wa.sent == []
+    bot.handle_incoming({"id": "w2", "from": OWNER, "text": "hello"})
+    bot.handle_incoming({"id": "w2", "from": OWNER, "text": "hello"})
+    assert bot.wa.sent == [(OWNER, "claude:hello")]
+
+
+def test_scheduled_update_uses_template_when_window_closed_then_releases():
+    bot, clock, _ = make(when=datetime(2026, 12, 9, 9, 0, tzinfo=TZ))
+    bot.svc.sync_from_feed([{"text": "Approve deals"}])
+    assert bot.scheduled_update() == "sent (template)"
+    assert bot.wa.templates[0][2] == ["1 open tasks"]
+    bot.handle_incoming({"id": "w3", "from": OWNER, "text": "ok"})
+    assert "Approve deals" in bot.wa.sent[0][1]
+    assert len(bot.wa.sent) == 1  # "ok" just opened the held update
+    # Window now open; mid-day hour sends only changes
+    clock.dt = datetime(2026, 12, 9, 11, 0, tzinfo=TZ)
+    assert bot.scheduled_update() == "no change"
+    bot.svc.sync_from_feed([{"text": "Pay Daraz DMS"}])
+    assert bot.scheduled_update() == "sent (text)"
+    assert "New:" in bot.wa.sent[-1][1] and "2. Pay Daraz DMS" in bot.wa.sent[-1][1]
+
+
+def test_new_day_carries_over_open_tasks():
+    bot, clock, _ = make()
+    quick_command(bot.svc, "add: A")
+    quick_command(bot.svc, "add: B")
+    quick_command(bot.svc, "done 1")
+    clock.dt = datetime(2026, 12, 10, 9, 0, tzinfo=TZ)
+    assert [t["text"] for t in bot.svc.list_tasks()] == ["B"]
+
+
+def test_whatsapp_helpers():
+    body = b'{"x":1}'
+    sig = "sha256=" + hmac.new(b"s", body, hashlib.sha256).hexdigest()
+    assert verify_signature("s", body, sig) and not verify_signature("s", body, "sha256=00")
+    payload = {"entry": [{"changes": [{"value": {"messages": [
+        {"id": "a", "from": "1", "type": "text", "text": {"body": "hi"}}]}}]}]}
+    assert extract_messages(payload) == [{"id": "a", "from": "1", "type": "text", "text": "hi"}]
+    assert all(len(c) <= 50 for c in split_text("x" * 120 + "\nshort", 50))
+
+
+def test_http_routes():
+    bot, _, _ = make()
+    client = TestClient(create_app(bot, with_scheduler=False))
+    with client:
+        assert client.get("/webhook", params={"hub.mode": "subscribe", "hub.verify_token": "vt",
+                                              "hub.challenge": "42"}).text == "42"
+        assert client.get("/webhook", params={"hub.mode": "subscribe", "hub.verify_token": "no",
+                                              "hub.challenge": "42"}).status_code == 403
+        assert client.post("/api/feed", json={"tasks": []}).status_code == 401
+        r = client.post("/api/feed", json={"tasks": [{"text": "Approve deals"}]},
+                        headers={"Authorization": "Bearer feedtok"})
+        assert r.json()["added"] == 1
+        assert client.get("/api/tasks", headers={"Authorization": "Bearer feedtok"}).json()["tasks"][0]["number"] == 1
+        payload = {"entry": [{"changes": [{"value": {"messages": [
+            {"id": "z", "from": OWNER, "type": "text", "text": {"body": "done 1"}}]}}]}]}
+        raw = json.dumps(payload).encode()
+        sig = "sha256=" + hmac.new(b"secret", raw, hashlib.sha256).hexdigest()
+        assert client.post("/webhook", content=raw, headers={"X-Hub-Signature-256": "sha256=bad"}).status_code == 401
+        assert client.post("/webhook", content=raw, headers={"X-Hub-Signature-256": sig,
+                                                             "Content-Type": "application/json"}).status_code == 200
+    assert "Done: 1" in bot.wa.sent[-1][1]
+
+
+def test_agent_tool_loop_with_fake_claude():
+    bot, _, _ = make()
+    quick_command(bot.svc, "add: Approve Pandamart deals")
+
+    def block(**kw):
+        return SimpleNamespace(**kw)
+
+    responses = [
+        SimpleNamespace(stop_reason="tool_use", content=[
+            block(type="tool_use", id="t1", name="set_task_status", input={"numbers": [1], "done": True})]),
+        SimpleNamespace(stop_reason="end_turn", content=[block(type="text", text="Marked 1 done.")]),
+    ]
+    calls = []
+
+    def create(**kw):
+        calls.append(kw)
+        return responses[len(calls) - 1]
+
+    fake = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=create)))
+    agent = Agent(bot.svc, "claude-opus-5-5", client=fake)
+    assert agent.reply("I approved the Pandamart deals") == "Marked 1 done."
+    assert bot.store.get_task(bot.svc.today(), 1)["done"] == 1
+    assert calls[0]["fallbacks"] == "default" and calls[0]["model"] == "claude-opus-5-5"
+    assert calls[1]["messages"][-1]["content"][0]["type"] == "tool_result"
+
+
+def test_push_script_parses_daily_file():
+    import importlib.util, pathlib
+    spec = importlib.util.spec_from_file_location("push", pathlib.Path(__file__).parent.parent / "scripts/push_tasks.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    md = "## Meetings\n1. [x] Standup - done\n## Daily Sync sheet\n14. [ ] Check media plan [sheet row 60]\n"
+    assert mod.parse(md) == [
+        {"number": 1, "done": True, "text": "Standup - done", "category": "Meetings", "sheet_row": None},
+        {"number": 14, "done": False, "text": "Check media plan", "category": "Daily Sync sheet", "sheet_row": 60},
+    ]
