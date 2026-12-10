@@ -29,10 +29,15 @@ class Clock:
 
 class FakeWA:
     def __init__(self):
-        self.sent, self.templates = [], []
+        self.sent, self.templates, self.buttons = [], [], []
 
     def send_text(self, to, text):
         self.sent.append((to, text))
+        return f"wamid.{len(self.sent)}"
+
+    def send_buttons(self, to, body, buttons):
+        self.sent.append((to, body))
+        self.buttons.append(buttons)
         return f"wamid.{len(self.sent)}"
 
     def send_template(self, to, name, lang, params):
@@ -67,12 +72,12 @@ def make(env=None, when=datetime(2026, 12, 9, 10, 0, tzinfo=TZ)):
 def test_quick_commands_add_done_undo_list():
     bot, _, _ = make()
     svc = bot.svc
-    assert "added as *1*" in quick_command(svc, "add: Approve Pandamart deals")
+    assert "*1*" in quick_command(svc, "add: Approve Pandamart deals")
     quick_command(svc, "Add - Call Shihab")
     out = quick_command(svc, "done 1, 3")
-    assert "Done: 1" in out and "no task 3" in out
+    assert "1" in out and "3" in out and "~1. Approve" in out
     assert "~1. Approve Pandamart deals~" in quick_command(svc, "list")
-    assert "Reopened: 1" in quick_command(svc, "undo 1")
+    assert "1" in quick_command(svc, "undo 1")
     assert quick_command(svc, "what should I do first?") is None
 
 
@@ -115,7 +120,7 @@ def test_scheduled_update_uses_template_when_window_closed_then_releases():
     bot.handle_incoming({"id": "w3", "from": OWNER, "text": "ok"})
     texts = [t for _, t in bot.wa.sent]
     assert len(texts) == 3  # header + one card per task; "ok" just opened them
-    assert "Approve deals" in texts[1] and "done 1" in texts[1]
+    assert "Approve deals" in texts[1] and bot.wa.buttons[0][0][0].startswith("done:")
     assert "Pay Daraz DMS" in texts[2]
     # Window open: next hour sends cards again, as text; done tasks are not resent
     quick_command(bot.svc, "done 1")
@@ -181,7 +186,7 @@ def test_whatsapp_helpers():
     assert verify_signature("s", body, sig) and not verify_signature("s", body, "sha256=00")
     payload = {"entry": [{"changes": [{"value": {"messages": [
         {"id": "a", "from": "1", "type": "text", "text": {"body": "hi"}}]}}]}]}
-    assert extract_messages(payload) == [{"id": "a", "from": "1", "type": "text", "text": "hi", "reply_to": None}]
+    assert extract_messages(payload) == [{"id": "a", "from": "1", "type": "text", "text": "hi", "reply_to": None, "button_id": None}]
     assert all(len(c) <= 50 for c in split_text("x" * 120 + "\nshort", 50))
 
 
@@ -205,7 +210,7 @@ def test_http_routes():
         assert client.post("/webhook", content=raw, headers={"X-Hub-Signature-256": "sha256=bad"}).status_code == 401
         assert client.post("/webhook", content=raw, headers={"X-Hub-Signature-256": sig,
                                                              "Content-Type": "application/json"}).status_code == 200
-    assert "Done: 1" in bot.wa.sent[-1][1]
+    assert "~1. Approve deals~" in bot.wa.sent[-1][1]
 
 
 def test_agent_tool_loop_with_fake_claude():
@@ -249,3 +254,22 @@ def test_push_script_parses_daily_file():
 def test_commands_only_brain():
     from app.main import CommandsOnly
     assert "list" in CommandsOnly().reply("what's urgent?")
+
+
+def test_buttons_done_snooze_and_no_repeats():
+    bot, clock, _ = make(when=datetime(2026, 12, 9, 9, 0, tzinfo=TZ))
+    bot.handle_incoming({"id": "a", "from": OWNER, "text": "add: A"})
+    bot.handle_incoming({"id": "b", "from": OWNER, "text": "add: B"})
+    bot.handle_incoming({"id": "c", "from": OWNER, "text": "✅ Done", "button_id": "done:2026-12-09:1"})
+    assert bot.store.get_task("2026-12-09", 1)["done"] == 1
+    bot.handle_incoming({"id": "d", "from": OWNER, "text": "Snooze", "button_id": "snooze:2026-12-09:2"})
+    assert bot.reminders.all()[0]["text"].startswith("task 2")
+    seen = {bot.voice.say("done", n=1) for _ in range(40)}
+    assert len(seen) == 40  # no repeats in a day
+
+
+def test_final_update_label():
+    bot, clock, _ = make(when=datetime(2026, 12, 9, 17, 45, tzinfo=TZ))
+    bot.handle_incoming({"id": "a", "from": OWNER, "text": "add: A"})
+    bot.scheduled_update(final=True)
+    assert any("last check" in t for _, t in bot.wa.sent)

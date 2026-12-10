@@ -30,6 +30,9 @@ class Bot:
     def __init__(self, cfg: Settings, store: Store, wa: Any, agent: Any, svc: TaskService):
         self.cfg, self.store, self.wa, self.agent, self.svc = cfg, store, wa, agent, svc
         self.reminders = Reminders(store)
+        self.voice = persona.Voice(store, svc.today)
+        if hasattr(agent, "voice"):
+            agent.voice = self.voice
 
     # ---------- sending ----------
     def window_open(self) -> bool:
@@ -37,8 +40,16 @@ class Bot:
         return bool(last) and self.svc.now() - datetime.fromisoformat(last) < WINDOW
 
     def send(self, text: str, task_number: int | None = None) -> None:
-        """Send one message now and remember which task it was about (for swipe-replies)."""
-        wamid = self.wa.send_text(self.cfg.owner_number, text)
+        """Send one message now. Task messages get Done / Snooze buttons and are remembered
+        (so a swipe-reply "done" also works)."""
+        if task_number is not None:
+            day = self.svc.today()
+            wamid = self.wa.send_buttons(self.cfg.owner_number, text, [
+                (f"done:{day}:{task_number}", "✅ Done"),
+                (f"snooze:{day}:{task_number}", "⏰ Snooze 1h"),
+            ])
+        else:
+            wamid = self.wa.send_text(self.cfg.owner_number, text)
         self.store.log_chat("assistant", text, self.svc.now())
         if wamid and task_number is not None:
             links = self.store.get("msg_task", {}) or {}
@@ -75,8 +86,8 @@ class Bot:
         return True
 
     # ---------- scheduled updates ----------
-    def scheduled_update(self, force_full: bool = False) -> str:
-        """Hourly: one header, then one message per pending task."""
+    def scheduled_update(self, force_full: bool = False, final: bool = False) -> str:
+        """Hourly: one header, then one message per pending task. `final` = 5:45 PM wrap-up."""
         now = self.svc.now()
         tasks = self.svc.list_tasks()
         pending = [t for t in tasks if not t["done"]]
@@ -89,14 +100,17 @@ class Bot:
         self.store.set("ignored_updates", ignored)
 
         if not pending:
-            if self.store.get("all_clear_day") == self.svc.today() and not force_full:
+            if self.store.get("all_clear_day") == self.svc.today() and not (force_full or final):
                 return "nothing pending"
             self.store.set("all_clear_day", self.svc.today())
-            items = [{"text": persona.all_clear()}]
+            items = [{"text": self.voice.say("all_clear")}]
             teaser = "nothing pending"
         else:
-            items = [{"text": persona.header(len(pending), ignored)}]
-            items += [{"text": persona.task_card(t), "task": t["number"]} for t in pending]
+            head = persona.header(self.voice, len(pending), ignored)
+            if final:
+                head = "🏁 *last check before you leave, Rifat*\n" + head
+            items = [{"text": head}]
+            items += [{"text": persona.task_card(self.voice, t), "task": t["number"]} for t in pending]
             teaser = f"{len(pending)} pending tasks"
         how = self.deliver_many(items, teaser)
         self.store.mark_announced([t["id"] for t in tasks])
@@ -106,7 +120,7 @@ class Bot:
     def send_due_reminders(self) -> int:
         due = self.reminders.pop_due(self.svc.now())
         for r in due:
-            self.deliver(persona.reminder(r["text"]), "a reminder you asked for")
+            self.deliver(self.voice.say("remind_fire", text=r["text"]), "a reminder you asked for")
         return len(due)
 
     # ---------- incoming ----------
@@ -131,8 +145,7 @@ class Bot:
         if parsed["when"] is None:
             return ("remind you WHEN, Rifat 🙄 try: *remind me at 5pm to " + parsed["what"] + "*")
         r = self.reminders.add(parsed["when"], parsed["what"])
-        return (f"ok fine ⏰ {parsed['when'].strftime('%a %d %b, %I:%M %p')}: {r['text']}\n"
-                "i'll remind you. even on weekends. because i have no life 🙄")
+        return self.voice.say("remind_set", when=parsed["when"].strftime("%a %d %b, %I:%M %p"), text=r["text"])
 
     def handle_incoming(self, msg: dict[str, Any]) -> None:
         now = self.svc.now()
@@ -154,6 +167,22 @@ class Bot:
         if released and text.lower() in {"ok", "okay", "show", "list", "yes", "see", "view", "👍"}:
             return  # they were just opening the held update
 
+        # Tapped a button under a task message
+        bid = msg.get("button_id") or ""
+        if bid.startswith(("done:", "snooze:")):
+            action, day, num = bid.split(":", 2)
+            if day != self.svc.today():
+                self.send("that button's from another day, Rifat 🙄 send *list*")
+                return
+            if action == "done":
+                text = f"done {num}"
+            else:
+                t = self.store.get_task(day, int(num))
+                when = now + timedelta(hours=1)
+                self.reminders.add(when, f"task {num}: {t['text'] if t else ''}")
+                self.send(self.voice.say("snoozed", n=num, when=when.strftime("%I:%M %p").lstrip("0")))
+                return
+
         # Swipe-reply "done" on a task message
         link = (self.store.get("msg_task", {}) or {}).get(msg.get("reply_to") or "")
         if link and link["day"] == self.svc.today() and re.match(r"^\s*(done|undo|reopen)\W*\s*$|^\s*(✅|✔️|👍)\s*$", text, re.I):
@@ -163,10 +192,11 @@ class Bot:
         recent = self.store.recent_chat()
         self.store.log_chat("user", text, now)
         try:
-            answer = quick_command(self.svc, text) or self.reminder_command(text) or self.agent.reply(text, recent)
+            answer = (quick_command(self.svc, text, self.voice) or self.reminder_command(text)
+                      or self.agent.reply(text, recent))
         except Exception:
             log.exception("Failed to answer")
-            answer = "ugh something broke on my side. try again in a minute 😤"
+            answer = self.voice.say("error")
         self.send(answer)
 
 
@@ -196,8 +226,11 @@ def build_bot(cfg: Settings) -> Bot:
 class CommandsOnly:
     """Stand-in brain when no Claude API key is set: points the user to the fixed commands."""
 
+    voice: Any = None
+
     def reply(self, text: str, recent: list[dict[str, Any]] | None = None) -> str:
-        return "Rifat. i don't have a brain yet (no AI key) so i didn't get that 🙄\n\n" + HELP_TEXT
+        voice = self.voice or persona.Voice()
+        return voice.say("unknown") + "\n\n" + HELP_TEXT
 
 
 def start_scheduler(bot: Bot):
@@ -213,11 +246,23 @@ def start_scheduler(bot: Bot):
         except Exception:
             log.exception("Scheduled update failed")
 
+    def final_job():
+        try:
+            log.info("Final update: %s", bot.scheduled_update(final=True))
+        except Exception:
+            log.exception("Final update failed")
+
+    # Hourly 9:00..17:00, then the last check of the day at 17:45 (no 18:00 send).
     sched.add_job(
         job,
-        CronTrigger(day_of_week=cfg.work_days, hour=f"{cfg.work_start_hour}-{cfg.work_end_hour}",
+        CronTrigger(day_of_week=cfg.work_days, hour=f"{cfg.work_start_hour}-{cfg.work_end_hour - 1}",
                     minute=0, timezone=cfg.timezone),
         id="hourly-update", max_instances=1, coalesce=True, misfire_grace_time=900,
+    )
+    sched.add_job(
+        final_job,
+        CronTrigger(day_of_week=cfg.work_days, hour=cfg.work_end_hour - 1, minute=45, timezone=cfg.timezone),
+        id="final-update", max_instances=1, coalesce=True, misfire_grace_time=900,
     )
     def reminder_job():
         try:
@@ -298,9 +343,9 @@ def create_app(bot: Bot | None = None, with_scheduler: bool = True) -> FastAPI:
         return {"date": B().svc.today(), "tasks": B().svc.list_tasks()}
 
     @app.post("/api/notify")
-    def notify(full: bool = False, authorization: str | None = Header(default=None)):
+    def notify(full: bool = False, final: bool = False, authorization: str | None = Header(default=None)):
         require_feed_token(authorization)
-        return {"result": B().scheduled_update(force_full=full)}
+        return {"result": B().scheduled_update(force_full=full, final=final)}
 
     @app.post("/api/hello")
     def hello(authorization: str | None = Header(default=None)):

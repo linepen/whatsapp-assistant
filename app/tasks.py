@@ -149,7 +149,7 @@ _HELP = re.compile(r"^\s*(help|commands|\?)\s*$", re.I)
 HELP_TEXT = (
     "ugh fine, Rifat. here's what i get 🙄\n\n"
     "*list*  (everything today)\n"
-    "*done 3*  or  *done 1, 4, 7*  (or swipe-reply *done* on a task)\n"
+    "*done 3*  or  *done 1, 4, 7*  (or just tap ✅ Done under a task)\n"
     "*undo 3*  (reopen it, smh)\n"
     "*add: call Shihab about deals*\n"
     "*remind me at 5pm to call Haresy*\n"
@@ -163,8 +163,11 @@ def parse_numbers(s: str) -> list[int]:
     return [int(x) for x in re.findall(r"\d+", s)]
 
 
-def quick_command(svc: TaskService, text: str) -> str | None:
+def quick_command(svc: TaskService, text: str, voice: Any = None) -> str | None:
     """Handle the fixed commands. Returns the reply, or None if Claude should answer."""
+    if voice is None:
+        from .persona import Voice
+        voice = Voice()
     if _HELP.match(text):
         return HELP_TEXT
     if _LIST.match(text):
@@ -172,7 +175,7 @@ def quick_command(svc: TaskService, text: str) -> str | None:
     m = _ADD.match(text)
     if m:
         t = svc.add(m.group(1).strip())
-        return f"fine. added as *{t['number']}*: {t['text']} 🙄"
+        return voice.say("added", n=t["number"], text=t["text"])
     m = _DONE.match(text)
     if m:
         verb, nums = m.group(1).lower(), parse_numbers(m.group(2))
@@ -181,14 +184,13 @@ def quick_command(svc: TaskService, text: str) -> str | None:
         changed, missing, notes = svc.complete(nums, done=(verb == "done"))
         out = []
         if changed:
-            label = "Done" if verb == "done" else "Reopened"
-            out.append(f"{label}: " + ", ".join(str(t["number"]) for t in changed)
-                       + (" ✅ omg Rifat did something 😳" if verb == "done" else " 🙄 seriously?"))
+            nums = ", ".join(str(t["number"]) for t in changed)
+            out.append(voice.say("done" if verb == "done" else "undo", n=nums))
             out.extend(svc.line(t) for t in changed)
         if missing:
-            out.append("there's no task " + ", ".join(map(str, missing)) + " today. can you read 💀")
+            out.append(voice.say("missing", n=", ".join(map(str, missing))))
         out.extend(notes)
         open_n = sum(1 for t in svc.list_tasks() if not t["done"])
-        out.append(f"{open_n} still open. not that i'm counting. (i am)")
+        out.append(f"({open_n} still open)")
         return "\n".join(out)
     return None

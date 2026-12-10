@@ -29,16 +29,17 @@ def extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
             value = change.get("value", {})
             for msg in value.get("messages", []) or []:
                 kind = msg.get("type")
-                text = ""
+                text, button_id = "", None
                 if kind == "text":
                     text = msg.get("text", {}).get("body", "")
                 elif kind == "button":
                     text = msg.get("button", {}).get("text", "")
                 elif kind == "interactive":
                     inter = msg.get("interactive", {})
-                    text = (inter.get("button_reply") or inter.get("list_reply") or {}).get("title", "")
+                    reply = inter.get("button_reply") or inter.get("list_reply") or {}
+                    text, button_id = reply.get("title", ""), reply.get("id")
                 out.append({"id": msg.get("id"), "from": msg.get("from", ""), "type": kind, "text": text,
-                            "reply_to": (msg.get("context") or {}).get("id")})
+                            "reply_to": (msg.get("context") or {}).get("id"), "button_id": button_id})
     return out
 
 
@@ -85,6 +86,20 @@ class WhatsAppClient:
             })
             last = ((res or {}).get("messages") or [{}])[0].get("id")
         return last
+
+    def send_buttons(self, to: str, body: str, buttons: list[tuple[str, str]]) -> str | None:
+        """Text with up to 3 quick-reply buttons [(id, title<=20 chars)]."""
+        res = self._post({
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": body[:1024]},
+                "action": {"buttons": [{"type": "reply", "reply": {"id": i, "title": t[:20]}} for i, t in buttons[:3]]},
+            },
+        })
+        return ((res or {}).get("messages") or [{}])[0].get("id")
 
     def send_template(self, to: str, name: str, lang: str, params: list[str]) -> None:
         body: dict[str, Any] = {
