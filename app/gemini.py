@@ -28,16 +28,33 @@ FUNCTIONS = [{"name": t["name"], "description": t["description"], "parameters": 
 
 
 class GeminiAgent:
-    def __init__(self, svc: TaskService, api_key: str, model: str, http: Any = None):
+    def __init__(self, svc: TaskService, api_key: str, model: str, http: Any = None,
+                 fallbacks: list[str] | None = None):
         self.svc, self.api_key, self.model = svc, api_key, model
-        self.http = http or httpx.Client(timeout=60)
+        self.models = [model] + [m for m in (fallbacks or []) if m and m != model]
+        self.http = http or httpx.Client(timeout=45)
 
     run_tool = Agent.run_tool
     build_user_turn = Agent.build_user_turn
 
     def _call(self, contents: list[dict[str, Any]]) -> dict[str, Any]:
+        """Try each model in turn when one is overloaded or rate-limited (free tier)."""
+        last: Exception | None = None
+        for model in self.models:
+            try:
+                return self._call_one(model, contents)
+            except httpx.HTTPStatusError as e:
+                last = e
+                if e.response.status_code not in (429, 500, 503, 504):
+                    raise
+            except httpx.TimeoutException as e:
+                last = e
+        assert last is not None
+        raise last
+
+    def _call_one(self, model: str, contents: list[dict[str, Any]]) -> dict[str, Any]:
         r = self.http.post(
-            f"{BASE}/{self.model}:generateContent",
+            f"{BASE}/{model}:generateContent",
             headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
             json={
                 "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -46,7 +63,7 @@ class GeminiAgent:
             },
         )
         if r.status_code >= 400:
-            log.error("Gemini error %s: %s", r.status_code, r.text[:500])
+            log.error("Gemini %s error %s: %s", model, r.status_code, r.text[:300])
             r.raise_for_status()
         return r.json()
 
