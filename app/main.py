@@ -222,6 +222,21 @@ def create_app(bot: Bot | None = None, with_scheduler: bool = True) -> FastAPI:
         require_feed_token(authorization)
         return {"result": B().scheduled_update(force_full=full)}
 
+    @app.post("/api/hello")
+    def hello(authorization: str | None = Header(default=None)):
+        """Send Meta's pre-approved hello_world template to the owner.
+
+        Opens the chat on the owner's phone (useful for a new test number).
+        """
+        require_feed_token(authorization)
+        bot = B()
+        try:
+            bot.wa.send_template(bot.cfg.owner_number, "hello_world", "en_US", [])
+        except Exception as exc:  # report Meta's error to the caller
+            detail = getattr(getattr(exc, "response", None), "text", str(exc))
+            return {"ok": False, "error": detail[:500]}
+        return {"ok": True}
+
     return app
 
 
