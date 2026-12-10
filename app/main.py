@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any
@@ -12,7 +13,7 @@ from fastapi.responses import PlainTextResponse
 
 from .config import Settings, settings as default_settings
 from .store import Store
-from .tasks import TaskService, quick_command
+from .tasks import HELP_TEXT, TaskService, quick_command
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("bot")
@@ -113,7 +114,19 @@ def build_bot(cfg: Settings) -> Bot:
             log.exception("Google Sheet not available; continuing without it")
     svc = TaskService(store, cfg.timezone, sheet)
     wa = WhatsAppClient(cfg.whatsapp_token, cfg.phone_number_id, cfg.graph_version)
-    return Bot(cfg, store, wa, Agent(svc, cfg.anthropic_model), svc)
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        agent: Any = Agent(svc, cfg.anthropic_model)
+    else:
+        log.warning("ANTHROPIC_API_KEY not set: plain-language chat is off, commands still work")
+        agent = CommandsOnly()
+    return Bot(cfg, store, wa, agent, svc)
+
+
+class CommandsOnly:
+    """Stand-in brain when no Claude API key is set: points the user to the fixed commands."""
+
+    def reply(self, text: str, recent: list[dict[str, Any]] | None = None) -> str:
+        return "I can't answer free-form questions yet (no AI key set up).\n\n" + HELP_TEXT
 
 
 def start_scheduler(bot: Bot):

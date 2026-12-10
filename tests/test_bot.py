@@ -200,3 +200,8 @@ def test_push_script_parses_daily_file():
         {"number": 1, "done": True, "text": "Standup - done", "category": "Meetings", "sheet_row": None},
         {"number": 14, "done": False, "text": "Check media plan", "category": "Daily Sync sheet", "sheet_row": 60},
     ]
+
+
+def test_commands_only_brain():
+    from app.main import CommandsOnly
+    assert "list" in CommandsOnly().reply("what's urgent?")
