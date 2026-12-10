@@ -273,3 +273,28 @@ def test_final_update_label():
     bot.handle_incoming({"id": "a", "from": OWNER, "text": "add: A"})
     bot.scheduled_update(final=True)
     assert any("last check" in t for _, t in bot.wa.sent)
+
+
+def test_gemini_tool_loop():
+    from app.gemini import GeminiAgent
+    bot, _, _ = make()
+    quick_command(bot.svc, "add: Approve deals")
+    calls = []
+
+    class R:
+        def __init__(self, d): self.d, self.status_code, self.text = d, 200, ""
+        def json(self): return self.d
+
+    def post(url, headers, json):
+        calls.append(json)
+        if len(calls) == 1:
+            return R({"candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "set_task_status", "args": {"numbers": [1], "done": True}, "id": "x"},
+                 "thoughtSignature": "sig"}]}}]})
+        return R({"candidates": [{"content": {"parts": [{"text": "done, Rifat 🙄"}]}}]})
+
+    g = GeminiAgent(bot.svc, "k", "m", http=SimpleNamespace(post=post))
+    assert g.reply("i approved the deals") == "done, Rifat 🙄"
+    assert bot.store.get_task(bot.svc.today(), 1)["done"] == 1
+    assert calls[1]["contents"][1]["parts"][0]["thoughtSignature"] == "sig"
+    assert calls[1]["contents"][2]["parts"][0]["functionResponse"]["id"] == "x"

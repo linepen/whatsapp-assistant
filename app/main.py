@@ -217,8 +217,13 @@ def build_bot(cfg: Settings) -> Bot:
     wa = WhatsAppClient(cfg.whatsapp_token, cfg.phone_number_id, cfg.graph_version)
     if os.environ.get("ANTHROPIC_API_KEY"):
         agent: Any = Agent(svc, cfg.anthropic_model)
+    elif os.environ.get("GEMINI_API_KEY"):
+        from .gemini import GeminiAgent
+
+        agent = GeminiAgent(svc, os.environ["GEMINI_API_KEY"], os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"))
+        log.info("Using Gemini (%s) for plain-language chat", agent.model)
     else:
-        log.warning("ANTHROPIC_API_KEY not set: plain-language chat is off, commands still work")
+        log.warning("No AI key set (ANTHROPIC_API_KEY or GEMINI_API_KEY): plain-language chat is off")
         agent = CommandsOnly()
     return Bot(cfg, store, wa, agent, svc)
 
