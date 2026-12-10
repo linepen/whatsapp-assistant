@@ -352,6 +352,16 @@ def create_app(bot: Bot | None = None, with_scheduler: bool = True) -> FastAPI:
         require_feed_token(authorization)
         return {"result": B().scheduled_update(force_full=full, final=final)}
 
+    @app.post("/api/ask")
+    def ask(q: str, authorization: str | None = Header(default=None)):
+        """Test the AI brain without sending anything on WhatsApp. Note: tools can change tasks."""
+        require_feed_token(authorization)
+        try:
+            return {"answer": B().agent.reply(q, [])}
+        except Exception as exc:
+            detail = getattr(getattr(exc, "response", None), "text", str(exc))
+            return {"error": detail[:800]}
+
     @app.post("/api/hello")
     def hello(authorization: str | None = Header(default=None)):
         """Send Meta's pre-approved hello_world template to the owner.
