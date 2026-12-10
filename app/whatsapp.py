@@ -37,7 +37,8 @@ def extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 elif kind == "interactive":
                     inter = msg.get("interactive", {})
                     text = (inter.get("button_reply") or inter.get("list_reply") or {}).get("title", "")
-                out.append({"id": msg.get("id"), "from": msg.get("from", ""), "type": kind, "text": text})
+                out.append({"id": msg.get("id"), "from": msg.get("from", ""), "type": kind, "text": text,
+                            "reply_to": (msg.get("context") or {}).get("id")})
     return out
 
 
@@ -72,14 +73,18 @@ class WhatsAppClient:
             r.raise_for_status()
         return r.json()
 
-    def send_text(self, to: str, text: str) -> None:
+    def send_text(self, to: str, text: str) -> str | None:
+        """Send text (split if long). Returns the WhatsApp id of the last message sent."""
+        last = None
         for chunk in split_text(text):
-            self._post({
+            res = self._post({
                 "messaging_product": "whatsapp",
                 "to": to,
                 "type": "text",
                 "text": {"body": chunk, "preview_url": False},
             })
+            last = ((res or {}).get("messages") or [{}])[0].get("id")
+        return last
 
     def send_template(self, to: str, name: str, lang: str, params: list[str]) -> None:
         body: dict[str, Any] = {

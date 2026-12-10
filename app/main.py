@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -11,7 +12,9 @@ from typing import Any
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
+from . import persona
 from .config import Settings, settings as default_settings
+from .reminders import Reminders, parse_reminder
 from .store import Store
 from .tasks import HELP_TEXT, TaskService, quick_command
 
@@ -26,45 +29,111 @@ class Bot:
 
     def __init__(self, cfg: Settings, store: Store, wa: Any, agent: Any, svc: TaskService):
         self.cfg, self.store, self.wa, self.agent, self.svc = cfg, store, wa, agent, svc
+        self.reminders = Reminders(store)
 
     # ---------- sending ----------
     def window_open(self) -> bool:
         last = self.store.get("last_inbound_at")
         return bool(last) and self.svc.now() - datetime.fromisoformat(last) < WINDOW
 
-    def deliver(self, text: str, teaser: str) -> str:
-        """Send text if the 24h window is open; otherwise send the approved template and hold the text."""
-        to = self.cfg.owner_number
+    def send(self, text: str, task_number: int | None = None) -> None:
+        """Send one message now and remember which task it was about (for swipe-replies)."""
+        wamid = self.wa.send_text(self.cfg.owner_number, text)
+        self.store.log_chat("assistant", text, self.svc.now())
+        if wamid and task_number is not None:
+            links = self.store.get("msg_task", {}) or {}
+            links[wamid] = {"day": self.svc.today(), "number": task_number}
+            if len(links) > 400:  # keep the newest only
+                links = dict(list(links.items())[-300:])
+            self.store.set("msg_task", links)
+
+    def deliver_many(self, items: list[dict[str, Any]], teaser: str) -> str:
+        """items: [{"text": ..., "task": number|None}]. Sends them if the 24h window is open;
+        otherwise sends the approved template and holds them until Rifat replies."""
         if self.window_open():
-            self.wa.send_text(to, text)
-            self.store.log_chat("assistant", text, self.svc.now())
+            for it in items:
+                self.send(it["text"], it.get("task"))
             return "text"
-        self.store.set("held_message", text)
-        self.wa.send_template(to, self.cfg.template_name, self.cfg.template_lang, [teaser])
+        self.store.set("held_messages", items)
+        self.wa.send_template(self.cfg.owner_number, self.cfg.template_name, self.cfg.template_lang, [teaser])
         return "template"
+
+    def deliver(self, text: str, teaser: str) -> str:
+        return self.deliver_many([{"text": text}], teaser)
+
+    def release_held(self) -> bool:
+        held = self.store.get("held_messages") or []
+        legacy = self.store.get("held_message")
+        if legacy:
+            held = [{"text": legacy}] + held
+            self.store.set("held_message", None)
+        if not held:
+            return False
+        self.store.set("held_messages", [])
+        for it in held:
+            self.send(it["text"], it.get("task"))
+        return True
 
     # ---------- scheduled updates ----------
     def scheduled_update(self, force_full: bool = False) -> str:
+        """Hourly: one header, then one message per pending task."""
         now = self.svc.now()
-        full = force_full or now.hour in (self.cfg.work_start_hour, self.cfg.work_end_hour)
         tasks = self.svc.list_tasks()
-        open_n = sum(1 for t in tasks if not t["done"])
-        if full:
-            title = "*Good morning. Today's tasks*" if now.hour < 12 else "*End of day. Today's tasks*"
-            text = self.svc.full_list_text(title)
-            ids = [t["id"] for t in tasks]
-            teaser = f"{open_n} open tasks"
+        pending = [t for t in tasks if not t["done"]]
+
+        # Did Rifat answer since the last update? If not, the owl gets louder.
+        last_update, last_in = self.store.get("last_update_at"), self.store.get("last_inbound_at")
+        ignored = int(self.store.get("ignored_updates", 0) or 0)
+        if last_update:
+            ignored = ignored + 1 if (not last_in or last_in < last_update) else 0
+        self.store.set("ignored_updates", ignored)
+
+        if not pending:
+            if self.store.get("all_clear_day") == self.svc.today() and not force_full:
+                return "nothing pending"
+            self.store.set("all_clear_day", self.svc.today())
+            items = [{"text": persona.all_clear()}]
+            teaser = "nothing pending"
         else:
-            text, ids = self.svc.pending_changes()
-            if not text:
-                return "no change"
-            new_n = sum(1 for t in tasks if t["id"] in ids and not t["done"])
-            teaser = f"{new_n} new, {open_n} open tasks"
-        how = self.deliver(text, teaser)
-        self.store.mark_announced(ids)
-        return f"sent ({how})"
+            items = [{"text": persona.header(len(pending), ignored)}]
+            items += [{"text": persona.task_card(t), "task": t["number"]} for t in pending]
+            teaser = f"{len(pending)} pending tasks"
+        how = self.deliver_many(items, teaser)
+        self.store.mark_announced([t["id"] for t in tasks])
+        self.store.set("last_update_at", now.isoformat())
+        return f"sent ({how}, {len(pending)} tasks)"
+
+    def send_due_reminders(self) -> int:
+        due = self.reminders.pop_due(self.svc.now())
+        for r in due:
+            self.deliver(persona.reminder(r["text"]), "a reminder you asked for")
+        return len(due)
 
     # ---------- incoming ----------
+    def reminder_command(self, text: str) -> str | None:
+        low = text.strip().lower()
+        if low in ("reminders", "my reminders", "list reminders"):
+            items = self.reminders.all()
+            if not items:
+                return "no reminders. you're on your own, Rifat 🙄"
+            lines = ["your reminders (you're welcome) ⏰"]
+            for r in items:
+                lines.append(f"{r['id']}. {datetime.fromisoformat(r['when']).strftime('%a %d %b, %I:%M %p')} · {r['text']}")
+            lines.append("_cancel reminder 2_ to drop one")
+            return "\n".join(lines)
+        m = re.match(r"^\s*(cancel|delete|remove)\s+reminder\s+(\d+)\s*$", text, re.I)
+        if m:
+            ok = self.reminders.cancel(int(m.group(2)))
+            return "gone. like your motivation 💀" if ok else "no reminder with that number 🙄 send *reminders*"
+        parsed = parse_reminder(text, self.svc.now())
+        if parsed is None:
+            return None
+        if parsed["when"] is None:
+            return ("remind you WHEN, Rifat 🙄 try: *remind me at 5pm to " + parsed["what"] + "*")
+        r = self.reminders.add(parsed["when"], parsed["what"])
+        return (f"ok fine ⏰ {parsed['when'].strftime('%a %d %b, %I:%M %p')}: {r['text']}\n"
+                "i'll remind you. even on weekends. because i have no life 🙄")
+
     def handle_incoming(self, msg: dict[str, Any]) -> None:
         now = self.svc.now()
         if not msg.get("id") or not self.store.first_time_seen(msg["id"], now):
@@ -73,30 +142,32 @@ class Bot:
             log.info("Ignoring message from a number that is not the owner")
             return
         self.store.set("last_inbound_at", now.isoformat())
+        self.store.set("ignored_updates", 0)
         self.wa.mark_read(msg["id"])
 
-        held = self.store.get("held_message")
-        if held:
-            self.store.set("held_message", None)
-            self.wa.send_text(msg["from"], held)
-            self.store.log_chat("assistant", held, now)
+        released = self.release_held()
 
         text = (msg.get("text") or "").strip()
         if not text:
-            self.wa.send_text(msg["from"], "I can only read text messages for now.")
+            self.send("i only read text, Rifat. i'm not your photo album 🙄")
             return
-        if held and text.lower() in {"ok", "show", "list", "yes", "see", "view", "👍"}:
+        if released and text.lower() in {"ok", "okay", "show", "list", "yes", "see", "view", "👍"}:
             return  # they were just opening the held update
+
+        # Swipe-reply "done" on a task message
+        link = (self.store.get("msg_task", {}) or {}).get(msg.get("reply_to") or "")
+        if link and link["day"] == self.svc.today() and re.match(r"^\s*(done|undo|reopen)\W*\s*$|^\s*(✅|✔️|👍)\s*$", text, re.I):
+            verb = "undo" if text.lower().startswith(("undo", "reopen")) else "done"
+            text = f"{verb} {link['number']}"
 
         recent = self.store.recent_chat()
         self.store.log_chat("user", text, now)
         try:
-            answer = quick_command(self.svc, text) or self.agent.reply(text, recent)
+            answer = quick_command(self.svc, text) or self.reminder_command(text) or self.agent.reply(text, recent)
         except Exception:
             log.exception("Failed to answer")
-            answer = "Sorry, something went wrong on my side. Please try again in a minute."
-        self.wa.send_text(msg["from"], answer)
-        self.store.log_chat("assistant", answer, self.svc.now())
+            answer = "ugh something broke on my side. try again in a minute 😤"
+        self.send(answer)
 
 
 def build_bot(cfg: Settings) -> Bot:
@@ -126,7 +197,7 @@ class CommandsOnly:
     """Stand-in brain when no Claude API key is set: points the user to the fixed commands."""
 
     def reply(self, text: str, recent: list[dict[str, Any]] | None = None) -> str:
-        return "I can't answer free-form questions yet (no AI key set up).\n\n" + HELP_TEXT
+        return "Rifat. i don't have a brain yet (no AI key) so i didn't get that 🙄\n\n" + HELP_TEXT
 
 
 def start_scheduler(bot: Bot):
@@ -148,6 +219,15 @@ def start_scheduler(bot: Bot):
                     minute=0, timezone=cfg.timezone),
         id="hourly-update", max_instances=1, coalesce=True, misfire_grace_time=900,
     )
+    def reminder_job():
+        try:
+            n = bot.send_due_reminders()
+            if n:
+                log.info("Sent %d reminder(s)", n)
+        except Exception:
+            log.exception("Reminder check failed")
+
+    sched.add_job(reminder_job, "interval", minutes=1, id="reminders", max_instances=1, coalesce=True)
     sched.start()
     return sched
 

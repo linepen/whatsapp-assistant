@@ -147,12 +147,15 @@ _LIST = re.compile(r"^\s*(list|tasks|todo|to-do|status)\s*[?.!]*\s*$", re.I)
 _HELP = re.compile(r"^\s*(help|commands|\?)\s*$", re.I)
 
 HELP_TEXT = (
-    "*What I understand*\n"
-    "list  (today's tasks)\n"
-    "done 3  or  done 1, 4, 7\n"
-    "undo 3  (reopen a task)\n"
-    "add: call Shihab about deals\n"
-    "Or just ask me anything about your tasks in plain words."
+    "ugh fine, Rifat. here's what i get 🙄\n\n"
+    "*list*  (everything today)\n"
+    "*done 3*  or  *done 1, 4, 7*  (or swipe-reply *done* on a task)\n"
+    "*undo 3*  (reopen it, smh)\n"
+    "*add: call Shihab about deals*\n"
+    "*remind me at 5pm to call Haresy*\n"
+    "*remind me in 30 min to check mail*\n"
+    "*remind me tomorrow 10am to pay Daraz*\n"
+    "*reminders*  /  *cancel reminder 2*"
 )
 
 
@@ -169,7 +172,7 @@ def quick_command(svc: TaskService, text: str) -> str | None:
     m = _ADD.match(text)
     if m:
         t = svc.add(m.group(1).strip())
-        return f"Added as *{t['number']}*. {t['text']}"
+        return f"fine. added as *{t['number']}*: {t['text']} 🙄"
     m = _DONE.match(text)
     if m:
         verb, nums = m.group(1).lower(), parse_numbers(m.group(2))
@@ -179,12 +182,13 @@ def quick_command(svc: TaskService, text: str) -> str | None:
         out = []
         if changed:
             label = "Done" if verb == "done" else "Reopened"
-            out.append(f"{label}: " + ", ".join(str(t["number"]) for t in changed))
+            out.append(f"{label}: " + ", ".join(str(t["number"]) for t in changed)
+                       + (" ✅ omg Rifat did something 😳" if verb == "done" else " 🙄 seriously?"))
             out.extend(svc.line(t) for t in changed)
         if missing:
-            out.append("No task numbered " + ", ".join(map(str, missing)) + " today.")
+            out.append("there's no task " + ", ".join(map(str, missing)) + " today. can you read 💀")
         out.extend(notes)
         open_n = sum(1 for t in svc.list_tasks() if not t["done"])
-        out.append(f"{open_n} still open.")
+        out.append(f"{open_n} still open. not that i'm counting. (i am)")
         return "\n".join(out)
     return None

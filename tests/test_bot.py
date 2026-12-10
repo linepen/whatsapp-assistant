@@ -33,6 +33,7 @@ class FakeWA:
 
     def send_text(self, to, text):
         self.sent.append((to, text))
+        return f"wamid.{len(self.sent)}"
 
     def send_template(self, to, name, lang, params):
         self.templates.append((to, name, params))
@@ -66,10 +67,10 @@ def make(env=None, when=datetime(2026, 12, 9, 10, 0, tzinfo=TZ)):
 def test_quick_commands_add_done_undo_list():
     bot, _, _ = make()
     svc = bot.svc
-    assert "Added as *1*" in quick_command(svc, "add: Approve Pandamart deals")
+    assert "added as *1*" in quick_command(svc, "add: Approve Pandamart deals")
     quick_command(svc, "Add - Call Shihab")
     out = quick_command(svc, "done 1, 3")
-    assert "Done: 1" in out and "No task numbered 3" in out
+    assert "Done: 1" in out and "no task 3" in out
     assert "~1. Approve Pandamart deals~" in quick_command(svc, "list")
     assert "Reopened: 1" in quick_command(svc, "undo 1")
     assert quick_command(svc, "what should I do first?") is None
@@ -108,18 +109,61 @@ def test_incoming_only_from_owner_and_dedup():
 
 def test_scheduled_update_uses_template_when_window_closed_then_releases():
     bot, clock, _ = make(when=datetime(2026, 12, 9, 9, 0, tzinfo=TZ))
-    bot.svc.sync_from_feed([{"text": "Approve deals"}])
-    assert bot.scheduled_update() == "sent (template)"
-    assert bot.wa.templates[0][2] == ["1 open tasks"]
+    bot.svc.sync_from_feed([{"text": "Approve deals"}, {"text": "Pay Daraz DMS"}])
+    assert bot.scheduled_update() == "sent (template, 2 tasks)"
+    assert bot.wa.templates[0][2] == ["2 pending tasks"]
     bot.handle_incoming({"id": "w3", "from": OWNER, "text": "ok"})
-    assert "Approve deals" in bot.wa.sent[0][1]
-    assert len(bot.wa.sent) == 1  # "ok" just opened the held update
-    # Window now open; mid-day hour sends only changes
+    texts = [t for _, t in bot.wa.sent]
+    assert len(texts) == 3  # header + one card per task; "ok" just opened them
+    assert "Approve deals" in texts[1] and "done 1" in texts[1]
+    assert "Pay Daraz DMS" in texts[2]
+    # Window open: next hour sends cards again, as text; done tasks are not resent
+    quick_command(bot.svc, "done 1")
     clock.dt = datetime(2026, 12, 9, 11, 0, tzinfo=TZ)
-    assert bot.scheduled_update() == "no change"
-    bot.svc.sync_from_feed([{"text": "Pay Daraz DMS"}])
-    assert bot.scheduled_update() == "sent (text)"
-    assert "New:" in bot.wa.sent[-1][1] and "2. Pay Daraz DMS" in bot.wa.sent[-1][1]
+    bot.wa.sent.clear()
+    assert bot.scheduled_update() == "sent (text, 1 tasks)"
+    assert len(bot.wa.sent) == 2 and "Pay Daraz DMS" in bot.wa.sent[1][1]
+
+
+def test_nagging_grows_when_ignored_and_swipe_reply_done():
+    bot, clock, _ = make(when=datetime(2026, 12, 9, 8, 55, tzinfo=TZ))
+    bot.handle_incoming({"id": "w1", "from": OWNER, "text": "add: Approve deals"})
+    clock.dt = datetime(2026, 12, 9, 9, 0, tzinfo=TZ)
+    bot.scheduled_update()
+    clock.dt = datetime(2026, 12, 9, 10, 0, tzinfo=TZ)
+    bot.scheduled_update()
+    clock.dt = datetime(2026, 12, 9, 11, 0, tzinfo=TZ)
+    bot.scheduled_update()
+    assert bot.store.get("ignored_updates") == 2
+    assert "🦉" in bot.wa.sent[-2][1]  # header before the single task card
+    # Swipe-reply "done" on the last task card
+    card_id = f"wamid.{len(bot.wa.sent)}"
+    bot.handle_incoming({"id": "w2", "from": OWNER, "text": "Done", "reply_to": card_id})
+    assert bot.store.get_task(bot.svc.today(), 1)["done"] == 1
+    assert bot.store.get("ignored_updates") == 0
+
+
+def test_reminders_parse_store_and_fire():
+    from app.reminders import parse_reminder
+    now = datetime(2026, 12, 10, 16, 30, tzinfo=TZ)  # Thursday
+    r = parse_reminder("remind me at 5pm to call Haresy", now)
+    assert r["when"].hour == 17 and r["when"].day == 10 and r["what"] == "call Haresy"
+    r = parse_reminder("remind me in 30 min to check mail", now)
+    assert r["when"] == datetime(2026, 12, 10, 17, 0, tzinfo=TZ) and r["what"] == "check mail"
+    r = parse_reminder("remind me to pay Daraz on saturday at 11am", now)
+    assert r["when"] == datetime(2026, 12, 12, 11, 0, tzinfo=TZ) and r["what"] == "pay Daraz"
+    r = parse_reminder("remind me tomorrow to buy milk", now)
+    assert r["when"] == datetime(2026, 12, 11, 10, 0, tzinfo=TZ)
+    assert parse_reminder("remind me to buy milk", now)["when"] is None
+    assert parse_reminder("hello", now) is None
+
+    bot, clock, _ = make(when=datetime(2026, 12, 11, 9, 0, tzinfo=TZ))  # Friday
+    bot.handle_incoming({"id": "r1", "from": OWNER, "text": "remind me in 10 min to call mom"})
+    assert "call mom" in bot.wa.sent[-1][1]
+    clock.dt = datetime(2026, 12, 11, 9, 11, tzinfo=TZ)
+    assert bot.send_due_reminders() == 1
+    assert "⏰" in bot.wa.sent[-1][1] and "call mom" in bot.wa.sent[-1][1]
+    assert bot.send_due_reminders() == 0
 
 
 def test_new_day_carries_over_open_tasks():
@@ -137,7 +181,7 @@ def test_whatsapp_helpers():
     assert verify_signature("s", body, sig) and not verify_signature("s", body, "sha256=00")
     payload = {"entry": [{"changes": [{"value": {"messages": [
         {"id": "a", "from": "1", "type": "text", "text": {"body": "hi"}}]}}]}]}
-    assert extract_messages(payload) == [{"id": "a", "from": "1", "type": "text", "text": "hi"}]
+    assert extract_messages(payload) == [{"id": "a", "from": "1", "type": "text", "text": "hi", "reply_to": None}]
     assert all(len(c) <= 50 for c in split_text("x" * 120 + "\nshort", 50))
 
 
