@@ -33,22 +33,28 @@ class GeminiAgent:
         self.svc, self.api_key, self.model = svc, api_key, model
         self.models = [model] + [m for m in (fallbacks or []) if m and m != model]
         self.http = http or httpx.Client(timeout=45)
+        self.cooldown: dict[str, float] = {}  # model -> time it may be tried again
 
     run_tool = Agent.run_tool
     build_user_turn = Agent.build_user_turn
 
     def _call(self, contents: list[dict[str, Any]]) -> dict[str, Any]:
         """Try each model in turn when one is overloaded or rate-limited (free tier)."""
+        import time
         last: Exception | None = None
-        for model in self.models:
+        now = time.time()
+        ready = [m for m in self.models if self.cooldown.get(m, 0) <= now]
+        for model in ready or self.models:
             try:
                 return self._call_one(model, contents)
             except httpx.HTTPStatusError as e:
                 last = e
                 if e.response.status_code not in (429, 500, 503, 504):
                     raise
+                self.cooldown[model] = time.time() + 600  # skip a busy model for 10 minutes
             except httpx.TimeoutException as e:
                 last = e
+                self.cooldown[model] = time.time() + 600
         assert last is not None
         raise last
 
