@@ -237,6 +237,18 @@ def create_app(bot: Bot | None = None, with_scheduler: bool = True) -> FastAPI:
             return {"ok": False, "error": detail[:500]}
         return {"ok": True}
 
+    @app.post("/api/subscribe")
+    def subscribe(waba_id: str, authorization: str | None = Header(default=None)):
+        """Subscribe this app to a WhatsApp Business Account's webhooks."""
+        require_feed_token(authorization)
+        import httpx
+        cfg = B().cfg
+        base = f"https://graph.facebook.com/{cfg.graph_version}/{waba_id}/subscribed_apps"
+        headers = {"Authorization": f"Bearer {cfg.whatsapp_token}"}
+        post = httpx.post(base, headers=headers, timeout=30)
+        get = httpx.get(base, headers=headers, timeout=30)
+        return {"post": post.text[:500], "get": get.text[:1000]}
+
     return app
 
 
